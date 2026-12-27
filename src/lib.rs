@@ -360,7 +360,10 @@ impl VibeField {
         let v10 = self.get(x1, y0);
         let v01 = self.get(x0, y1);
         let v11 = self.get(x1, y1);
-        v00 * (1.0 - fx) * (1.0 - fy) + v10 * fx * (1.0 - fy) + v01 * (1.0 - fx) * fy + v11 * fx * fy
+        v00 * (1.0 - fx) * (1.0 - fy)
+            + v10 * fx * (1.0 - fy)
+            + v01 * (1.0 - fx) * fy
+            + v11 * fx * fy
     }
 
     /// Resample to a new grid size using bilinear interpolation.
@@ -450,14 +453,7 @@ impl VibeFieldPair {
     }
 
     /// Transfer energy from source to sink. Returns false if insufficient.
-    pub fn transfer(
-        &mut self,
-        sx: usize,
-        sy: usize,
-        dx: usize,
-        dy: usize,
-        amount: f64,
-    ) -> bool {
+    pub fn transfer(&mut self, sx: usize, sy: usize, dx: usize, dy: usize, amount: f64) -> bool {
         if !self.source.withdraw(sx, sy, amount) {
             return false;
         }
