@@ -1,14 +1,14 @@
 # lau-vibe-field
 
-**CUDA/cuDNN of PLATO — the vibe field as a first-class compute primitive.**
+**The vibe field as a first-class compute primitive.** It runs on the CPU; there is no GPU code.
 
-What a tensor is to PyTorch, a vibe field is to PLATO. A scalar field `f64` over 2D space with conservation enforcement, diffusion, advection, gradient/Laplacian computation, local extrema detection, bilinear interpolation, and resampling. Flat buffer with SIMD-friendly layout, ready for GPU offload.
+What a tensor is to PyTorch, a vibe field is to PLATO. A scalar field `f64` over 2D space with conservation enforcement, diffusion, advection, gradient/Laplacian computation, local extrema detection, bilinear interpolation, and resampling. Flat buffer with SIMD-friendly layout.
 
 ---
 
 ## What This Does
 
-`lau-vibe-field` provides the core spatial data structure for the Lau platform. A **vibe field** is a 2D grid of `f64` values representing energy, attention, emotion, or any continuous scalar quantity distributed across space. The library enforces **strict energy conservation** (deposits and withdrawals are atomic, total energy is tracked incrementally) and provides PDE-level operations: diffusion (heat equation), semi-Lagrangian advection, gradient/Laplacian computation, and divergence.
+`lau-vibe-field` provides the core spatial data structure for the Lau platform. A **vibe field** is a 2D grid of `f64` values representing energy, attention, emotion, or any continuous scalar quantity distributed across space. The library enforces **bookkeeping of the total** (deposits and withdrawals are all or nothing; advection and resampling can change the total, and it is recorded) and provides PDE-level operations: diffusion (heat equation), semi-Lagrangian advection, gradient/Laplacian computation, and divergence.
 
 Multiple fields are managed by a `VibeFieldEngine` that ticks them forward together, and `VibeFieldPair` enables conservation-preserving energy transfers between two fields.
 
@@ -16,7 +16,7 @@ Multiple fields are managed by a `VibeFieldEngine` that ticks them forward toget
 
 ## Key Idea
 
-A vibe field is just a flat `Vec<f64>` with width × height, but the invariant is what matters: **every operation preserves or explicitly tracks total energy**. You can deposit, withdraw, diffuse, advect, and resample — and at any point, `total_energy` is the exact sum of all cells. This makes it safe to use as a budgeting mechanism: rooms share a global energy budget, and no room can spend more than the system allows.
+A vibe field is just a flat `Vec<f64>` with width × height, but the invariant is what matters: **every operation preserves or explicitly tracks total energy** (up to floating-point rounding). You can deposit, withdraw, diffuse, advect, and resample — and at any point, `total_energy` is the exact sum of all cells. This makes it safe to use as a budgeting mechanism: rooms share a global energy budget, and no room can spend more than the system allows.
 
 ---
 
@@ -24,7 +24,7 @@ A vibe field is just a flat `Vec<f64>` with width × height, but the invariant i
 
 ```toml
 [dependencies]
-lau-vibe-field = "0.1.0"
+lau-vibe-field = "0.2"
 ```
 
 ```bash
@@ -114,13 +114,13 @@ assert!(pair.is_conserved(100.0, 1e-10)); // combined energy unchanged
 | `gradient(x, y)` | Central-difference gradient → `(∂f/∂x, ∂f/∂y)` |
 | `laplacian(x, y)` | Discrete Laplacian: `Σneighbors − 4·center` |
 | `divergence(x, y)` | Divergence of the gradient field |
-| `diffuse(rate)` | One heat equation step. Rate ∈ [0, 0.25] for stability. |
+| `diffuse(rate)` | One heat equation step. Returns false and does nothing if the rate is outside [0, 0.25]. |
 | `advect(vx, vy, dt)` | Semi-Lagrangian advection by velocity fields |
 | `interpolate(x, y)` | Bilinear interpolation at continuous coordinates |
 | `resample(w, h)` | Resample to new grid size via bilinear interpolation |
 | `normalize()` | Scale so total energy = 1.0 |
 | `neighborhood(x, y, r)` | All cells within Euclidean radius `r` |
-| `local_maxima()` / `local_minima()` | Cells greater/less than all 8 neighbors |
+| `local_maxima()` / `local_minima()` | Cells no neighbor of 8 exceeds / is below |
 | `snapshot()` | Immutable `VibeSnapshot` |
 | `field_stats()` | `FieldStats` { min, max, mean, std_dev, total_energy, entropy } |
 | `is_conserved(expected, tol)` | Check energy invariant |
@@ -178,7 +178,7 @@ Flat `Vec<f64>` with row-major indexing: `data[y * width + x]`. Cache-friendly f
 - `withdraw`: removes energy, decrements total. Fails on OOB, negative, or insufficient funds.
 - `set`: updates total by `new_value - old_value`.
 - `transfer` (in `VibeFieldPair`): atomic withdraw + deposit with rollback on failure.
-- `diffuse`: recomputes total from scratch after each step (diffusion can slightly violate conservation at boundaries).
+- `diffuse`: recomputes total from scratch after each step (diffusion keeps it: nothing flows across an edge).
 
 ### Diffusion (Heat Equation)
 

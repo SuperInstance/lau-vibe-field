@@ -3,8 +3,8 @@
 //! The vibe field as a first-class compute primitive.
 //! What a tensor is to PyTorch, a vibe field is to PLATO.
 //!
-//! A scalar field f64 over 2D space with conservation enforcement.
-//! Flat buffer with SIMD-friendly layout, ready for GPU offload.
+//! A scalar field f64 over 2D space that tracks its total.
+//! Runs on the CPU; there is no GPU code.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -64,17 +64,17 @@ impl VibeSnapshot {
         if x >= self.width || y >= self.height {
             0.0
         } else {
-            self.data[y * self.width + x]
+            self.data.get(y * self.width + x).copied().unwrap_or(0.0)
         }
     }
 
     pub fn gradient(&self, x: usize, y: usize) -> (f64, f64) {
-        let dx = if x == 0 || x + 1 >= self.width {
+        let dx = if x == 0 || x >= self.width.saturating_sub(1) || y >= self.height {
             0.0
         } else {
             (self.get(x + 1, y) - self.get(x - 1, y)) / 2.0
         };
-        let dy = if y == 0 || y + 1 >= self.height {
+        let dy = if y == 0 || y >= self.height.saturating_sub(1) || x >= self.width {
             0.0
         } else {
             (self.get(x, y + 1) - self.get(x, y - 1)) / 2.0
@@ -99,9 +99,17 @@ pub struct VibeField {
     pub readers: Vec<Reader>,
 }
 
+/// The largest grid [`VibeField::new`] will allocate.
+pub const MAX_CELLS: usize = 1 << 26;
+
 impl VibeField {
-    /// Create a zeroed field.
+    /// Create a zeroed field. A grid of more than [`MAX_CELLS`] cells is not
+    /// supported and gives an empty 0 x 0 field.
     pub fn new(width: usize, height: usize, resolution: f64) -> Self {
+        let (width, height) = match width.checked_mul(height) {
+            Some(cells) if cells <= MAX_CELLS => (width, height),
+            _ => (0, 0),
+        };
         Self {
             data: vec![0.0; width * height],
             width,
@@ -122,54 +130,68 @@ impl VibeField {
         if x >= self.width || y >= self.height {
             0.0
         } else {
-            self.data[self.idx(x, y)]
+            self.data.get(self.idx(x, y)).copied().unwrap_or(0.0)
         }
     }
 
-    /// Set a cell value, updating total_energy.
+    /// Set a cell value, updating total_energy. A value that is not finite,
+    /// or a position outside the field, is ignored.
     pub fn set(&mut self, x: usize, y: usize, value: f64) {
         if x < self.width && y < self.height {
             let i = self.idx(x, y);
-            let old = self.data[i];
-            self.total_energy += value - old;
-            self.data[i] = value;
+            let total = self.total_energy;
+            if let Some(cell) = self.data.get_mut(i) {
+                let next = total + (value - *cell);
+                if value.is_finite() && next.is_finite() {
+                    *cell = value;
+                    self.total_energy = next;
+                }
+            }
         }
     }
 
-    /// Deposit energy. Conservation: total can't exceed implied budget.
-    /// Returns false if deposit would make cell negative (shouldn't happen) or OOB.
+    /// Deposit energy. Returns false, changing nothing, outside the field or
+    /// for an amount that is negative, not finite or would overflow.
     pub fn deposit(&mut self, x: usize, y: usize, amount: f64) -> bool {
-        if x >= self.width || y >= self.height || amount < 0.0 {
+        if x >= self.width || y >= self.height || !(amount.is_finite() && amount >= 0.0) {
             return false;
         }
         let i = self.idx(x, y);
-        self.data[i] += amount;
-        self.total_energy += amount;
-        true
+        let total = self.total_energy + amount;
+        match self.data.get_mut(i) {
+            Some(cell) if (*cell + amount).is_finite() && total.is_finite() => {
+                *cell += amount;
+                self.total_energy = total;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Withdraw energy. Can't go below 0.
     pub fn withdraw(&mut self, x: usize, y: usize, amount: f64) -> bool {
-        if x >= self.width || y >= self.height || amount < 0.0 {
+        if x >= self.width || y >= self.height || !(amount.is_finite() && amount >= 0.0) {
             return false;
         }
         let i = self.idx(x, y);
-        if self.data[i] < amount {
-            return false;
+        match self.data.get_mut(i) {
+            Some(cell) if *cell >= amount => {
+                *cell -= amount;
+                self.total_energy -= amount;
+                true
+            }
+            _ => false,
         }
-        self.data[i] -= amount;
-        self.total_energy -= amount;
-        true
     }
 
     /// Central-difference gradient.
     pub fn gradient(&self, x: usize, y: usize) -> (f64, f64) {
-        let dx = if x == 0 || x + 1 >= self.width {
+        let dx = if x == 0 || x >= self.width.saturating_sub(1) || y >= self.height {
             0.0
         } else {
             (self.get(x + 1, y) - self.get(x - 1, y)) / 2.0
         };
-        let dy = if y == 0 || y + 1 >= self.height {
+        let dy = if y == 0 || y >= self.height.saturating_sub(1) || x >= self.width {
             0.0
         } else {
             (self.get(x, y + 1) - self.get(x, y - 1)) / 2.0
@@ -177,23 +199,26 @@ impl VibeField {
         (dx, dy)
     }
 
-    /// Discrete Laplacian.
+    /// Discrete Laplacian. Nothing flows across the edge of the field.
     pub fn laplacian(&self, x: usize, y: usize) -> f64 {
+        if x >= self.width || y >= self.height {
+            return 0.0;
+        }
         let center = self.get(x, y);
-        let neighbors = self.get(x + 1, y)
+        let neighbors = self.get((x + 1).min(self.width - 1), y)
             + self.get(x.saturating_sub(1), y)
-            + self.get(x, y + 1)
+            + self.get(x, (y + 1).min(self.height - 1))
             + self.get(x, y.saturating_sub(1));
         neighbors - 4.0 * center
     }
 
-    /// Divergence of the gradient field at a point.
+    /// Divergence of the central-difference gradient field at a point.
     pub fn divergence(&self, x: usize, y: usize) -> f64 {
-        let (_, gy_right) = self.gradient(x + 1, y);
-        let (_, gy_left) = self.gradient(x.saturating_sub(1), y);
-        let (gx_up, _) = self.gradient(x, y.saturating_sub(1));
-        let (gx_down, _) = self.gradient(x, y + 1);
-        (gx_down - gx_up) / 2.0 + (gy_right - gy_left) / 2.0
+        let (gx_right, _) = self.gradient(x.saturating_add(1), y);
+        let (gx_left, _) = self.gradient(x.saturating_sub(1), y);
+        let (_, gy_down) = self.gradient(x, y.saturating_add(1));
+        let (_, gy_up) = self.gradient(x, y.saturating_sub(1));
+        (gx_right - gx_left) / 2.0 + (gy_down - gy_up) / 2.0
     }
 
     pub fn total_energy(&self) -> f64 {
@@ -207,7 +232,7 @@ impl VibeField {
     /// Scale field so total energy = 1.0.
     pub fn normalize(&mut self) {
         let e = self.total_energy;
-        if e.abs() > f64::EPSILON {
+        if e.is_finite() && e.abs() > f64::EPSILON {
             let scale = 1.0 / e;
             for v in &mut self.data {
                 *v *= scale;
@@ -216,8 +241,12 @@ impl VibeField {
         }
     }
 
-    /// One diffusion step (heat equation). rate in [0, 0.25] for stability.
-    pub fn diffuse(&mut self, rate: f64) {
+    /// One diffusion step (heat equation). The total is kept. A rate outside
+    /// [0, 0.25] is unstable: nothing changes and this returns false.
+    pub fn diffuse(&mut self, rate: f64) -> bool {
+        if !(0.0..=0.25).contains(&rate) || self.data.len() != self.width * self.height {
+            return false;
+        }
         let w = self.width;
         let h = self.height;
         let mut next = self.data.clone();
@@ -231,6 +260,7 @@ impl VibeField {
         // Recompute total energy
         self.total_energy = next.iter().sum();
         self.data = next;
+        true
     }
 
     /// Advect energy by a velocity field. Simple semi-Lagrangian.
@@ -255,9 +285,10 @@ impl VibeField {
     /// Get all cells within radius with their values.
     pub fn neighborhood(&self, x: usize, y: usize, radius: usize) -> Vec<((usize, usize), f64)> {
         let mut result = Vec::new();
-        let r = radius as i64;
-        let cx = x as i64;
-        let cy = y as i64;
+        // No cell is farther away than this.
+        let r = radius.min(self.width.saturating_add(self.height)) as i64;
+        let cx = x.min(MAX_CELLS * 2) as i64;
+        let cy = y.min(MAX_CELLS * 2) as i64;
         let r2 = r * r;
         for dy in -r..=r {
             for dx in -r..=r {
@@ -278,7 +309,7 @@ impl VibeField {
         result
     }
 
-    /// Find local maxima (cells greater than all 8 neighbors).
+    /// Find local maxima (cells no neighbor of 8 exceeds; plateaus count).
     pub fn local_maxima(&self) -> Vec<(usize, usize)> {
         let mut result = Vec::new();
         for y in 0..self.height {
@@ -313,7 +344,7 @@ impl VibeField {
         result
     }
 
-    /// Find local minima (cells less than all 8 neighbors).
+    /// Find local minima (cells no neighbor of 8 is below; plateaus count).
     pub fn local_minima(&self) -> Vec<(usize, usize)> {
         let mut result = Vec::new();
         for y in 0..self.height {
@@ -348,19 +379,28 @@ impl VibeField {
         result
     }
 
-    /// Bilinear interpolation at continuous coordinates.
+    /// Bilinear interpolation at continuous coordinates. Coordinates outside
+    /// the field take the value at the nearest edge.
     pub fn interpolate(&self, world_x: f64, world_y: f64) -> f64 {
+        if self.width == 0 || self.height == 0 {
+            return 0.0;
+        }
+        let world_x = world_x.clamp(0.0, (self.width - 1) as f64);
+        let world_y = world_y.clamp(0.0, (self.height - 1) as f64);
         let x0 = world_x.floor() as usize;
         let y0 = world_y.floor() as usize;
-        let x1 = x0 + 1;
-        let y1 = y0 + 1;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
         let fx = world_x - x0 as f64;
         let fy = world_y - y0 as f64;
         let v00 = self.get(x0, y0);
         let v10 = self.get(x1, y0);
         let v01 = self.get(x0, y1);
         let v11 = self.get(x1, y1);
-        v00 * (1.0 - fx) * (1.0 - fy) + v10 * fx * (1.0 - fy) + v01 * (1.0 - fx) * fy + v11 * fx * fy
+        v00 * (1.0 - fx) * (1.0 - fy)
+            + v10 * fx * (1.0 - fy)
+            + v01 * (1.0 - fx) * fy
+            + v11 * fx * fy
     }
 
     /// Resample to a new grid size using bilinear interpolation.
@@ -450,14 +490,7 @@ impl VibeFieldPair {
     }
 
     /// Transfer energy from source to sink. Returns false if insufficient.
-    pub fn transfer(
-        &mut self,
-        sx: usize,
-        sy: usize,
-        dx: usize,
-        dy: usize,
-        amount: f64,
-    ) -> bool {
+    pub fn transfer(&mut self, sx: usize, sy: usize, dx: usize, dy: usize, amount: f64) -> bool {
         if !self.source.withdraw(sx, sy, amount) {
             return false;
         }
@@ -506,9 +539,16 @@ impl VibeFieldEngine {
         }
     }
 
-    pub fn create_field(&mut self, name: &str, width: usize, height: usize, resolution: f64) {
+    /// Adds a zeroed field. A field already using the name is returned.
+    pub fn create_field(
+        &mut self,
+        name: &str,
+        width: usize,
+        height: usize,
+        resolution: f64,
+    ) -> Option<VibeField> {
         self.fields
-            .insert(name.to_string(), VibeField::new(width, height, resolution));
+            .insert(name.to_string(), VibeField::new(width, height, resolution))
     }
 
     pub fn deposit(&mut self, field: &str, x: usize, y: usize, amount: f64) -> bool {

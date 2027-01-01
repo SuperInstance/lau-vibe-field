@@ -1,8 +1,9 @@
 [package]
 name = "lau-vibe-field"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "CUDA/cuDNN of PLATO — the vibe field as a first-class compute primitive"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/", "target/"]
+description = "A 2-D f64 field with deposits, diffusion, gradients and advection (CPU)"
 license = "MIT"
 repository = "https://github.com/SuperInstance/lau-vibe-field"
 
